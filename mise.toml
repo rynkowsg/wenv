@@ -1,0 +1,51 @@
+[settings]
+lockfile = true
+
+[tool_alias]
+awscli = "aqua:aws/aws-cli"
+babashka = "github:babashka/babashka"
+java = "core:java"
+jq = "aqua:jqlang/jq"
+sosh = "http:sosh"
+yq = "aqua:mikefarah/yq"
+
+[tools]
+# versions: https://github.com/aws/aws-cli/tags
+# changelog: https://github.com/aws/aws-cli/blob/v2/CHANGELOG.rst
+awscli = { version = "2.38.1", symlink_bins = "true" }
+
+# releases: https://github.com/babashka/babashka/releases
+# changelog: https://github.com/babashka/babashka/blob/master/CHANGELOG.md
+babashka = { version = "1.13.230", depends = ["java"] }
+
+# versions: https://github.com/adoptium/temurin25-binaries/releases
+# changelog: https://adoptium.net/temurin/release-notes/?version=25
+java = "temurin-25.0.5.1+2.0.LTS"
+
+# releases: https://github.com/jqlang/jq/releases
+# changelog: https://github.com/jqlang/jq/blob/master/NEWS.md
+jq = "1.8.2"
+
+# releases: https://github.com/rynkowsg/sosh/tags
+# changelog: https://github.com/rynkowsg/sosh/blob/main/CHANGELOG.md
+sosh = {
+    version = "0.2.1",
+    url = "https://raw.githubusercontent.com/rynkowsg/sosh/v{{version}}/main/src/pl/rynkowski/sosh.cljc",
+    bin = "sosh",
+    depends = ["babashka"],
+}
+
+# releases: https://github.com/mikefarah/yq/releases
+yq = "4.54.1"
+
+[tasks."deps"]
+run = "mise outdated --bump"
+[tasks."deps:upgrade"]
+run = "mise outdated --bump && mise upgrade --bump --interactive"
+
+# `mise lock` only updates or adds entries, it never drops them. After renaming a
+# tool key the entry under the old name stays in the lockfile, so recreate the
+# file from scratch instead of refreshing it in place.
+[tasks."lock:recreate"]
+description = "Recreate mise.lock from scratch"
+run = "rm -f mise.lock && mise lock"

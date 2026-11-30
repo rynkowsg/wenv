@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+
+# wenv: assume an IAM role for a module, load SSM env vars, then run a command.
+# See docs/deploy_environment.md for full documentation.
+#
+# A module config file is required in the module directory. Accepted names:
+# module.yaml, module.yml, module.yaml.tmpl, module.yml.tmpl, wenv.yaml,
+# wenv.yml. Only one may exist. .tmpl variants are processed through envsubst
+# before parsing, so any env var (e.g. ${IAC_ACCOUNT_ID}) can be referenced in
+# the config. wenv.* configs are always processed through envsubst too.
+#
+# The config is a map of profile-name -> config. The active profile is selected
+# with -p/--profile (default: "default"); its subtree provides the fields below.
+# A config with a single "default:" profile is the common case:
+#   default:
+#     iam_role: "arn:aws:iam::...:role/..."
+#
+# Module config fields (all optional), read from the selected profile:
+#   iam_role                            — full ARN to assume, e.g. arn:aws:iam::123456789012:role/iac/my-role.
+#                                         If absent, the script uses the current AWS credentials as-is.
+#   env_vars_from_ssm_paths_list        — list of SSM paths; each exported as env var named after the last path segment
+#   env_vars_from_ssm_path_prefix_list  — list of SSM path prefixes; all params under each prefix exported as env vars
+#   env_vars_from_ssm_paths_map         — map of ENV_VAR_NAME -> SSM path; exports each param under an explicit name
+#   env_vars_map                        — map of ENV_VAR_NAME -> literal value; a null value unsets the var instead of exporting it
+#
+# Usage (<aws-profile> must have permissions to assume the module's iam_role, if any):
+#   aws-vault exec <aws-profile> -- wenv -- tf apply
+#   aws-vault exec <aws-profile> -- wenv -- aws sts get-caller-identity
+#   aws-vault exec <aws-profile> -- wenv -p <env-profile> -- tf apply
+#
+# Optional env:
+#   MODULE_PATH     path to module directory, default "." (current directory)
+#   STS_DURATION    seconds to assume role for, default 1200 (20 minutes)
+#
+# Shell completion:
+#   wenv --completion-bash <words...>   prints the candidates for wenv's own
+#                                       arguments, one per line, for the last of
+#                                       the given words
+#
+# The words are the ones typed after `wenv`, up to and including the one being
+# completed. The shell side (tag-wenv in the dotfiles) filters the list and
+# hands everything from the command word on to that command's own completion,
+# so `wenv -- terraform <TAB>` completes terraform.
+#
+# wenv hands out candidates rather than completing the line itself, the way
+# @bin/tf does, because it is a command prefix: `wenv -- <cmd> ...`. A
+# `complete -C` completer is a child process that can only print strings, so it
+# has no way to pass the rest of the line to the wrapped command's completion.
+# That part has to happen in the shell.
+#
+# Requires:
+#   - jq
+#   - yq
+#   - envsubst (from gettext)
+#   - aws CLI v2
+#
+# Status: iter-1, problem-surface discovery.
+# This script is the first iteration of what is intended to become a standalone tool —
+# something between dotenv, aws-vault, and a generic SSM/secrets-store env loader. The
+# three SSM loading modes (env_vars_from_ssm_paths_list, env_vars_from_ssm_path_prefix_list,
+# env_vars_from_ssm_paths_map) are not "flexibility for its own sake" — they map out the
+# real shapes of config encountered so far, so the eventual extraction can be designed
+# against an observed surface, not a guessed one. Treat additions here as data points
+# for that future tool, not as long-term API commitments.
+#
+# Version history:
+#   0.6.0 (2026-09-03) — Add --completion-bash: prints the shell completion
+#                        candidates for wenv's own arguments, that is -p and
+#                        --profile plus the profile names read from the module
+#                        config.
+#   0.5.0 (2026-07-20) — Add env_vars_map: a map of ENV_VAR_NAME -> literal
+#                        value, applied after role assumption and SSM loading.
+#                        A non-null value is exported; a null value unsets the
+#                        var (e.g. to drop a stale AWS_SESSION_TOKEN inherited
+#                        from the parent environment).
+#   0.4.2 (2026-07-20) — Remove the now-unused repo-root machinery (REPO_ROOT,
+#                        MODULE_PATH_REL, find_repo_root_dir) left over after
+#                        the guard removal; git is no longer required.
+#   0.4.1 (2026-07-20) — Drop the "must be run from a module subdirectory"
+#                        guard, so a module config (e.g. wenv.yaml) may live at
+#                        the repo root.
+#   0.4.0 (2026-07-20) — Rename script to `wenv`. Also accept wenv.yaml /
+#                        wenv.yml module configs, which are always processed
+#                        through envsubst regardless of extension.
+#   0.3.0 (2026-07-19) — Add -p/--profile: module config is now a map of
+#                        profile-name -> config; the selected profile (default
+#                        "default") provides the fields. Existing configs moved
+#                        under a single "default:" profile.
+#   0.2.1 (2026-06-13) — Fail if a ${VAR} referenced in a .tmpl config is unset
+#                        or empty, instead of expanding it to "".
+#   0.2.0 (2026-05-16) — Support .tmpl module configs via envsubst; iam_role
+#                        must now be a full ARN (role-path/name shorthands
+#                        dropped); existing configs migrated to .tmpl.
+#   0.1.1 (2026-05-13) — Surface AWS CLI stderr instead of swallowing it, so
+#                        the real cause of failures is visible.
+#   0.1.0 (2026-03-23) — Initial: assume iam_role, load env_vars_from_ssm_*
+#                        from a (flat) module config, exec the given command.
+
+# Bash Strict Mode Settings
+set -euo pipefail
+# Path Initialization
+SCRIPT_PATH_1="${BASH_SOURCE[0]:-$0}"
+SCRIPT_PATH="$([[ ! "${SCRIPT_PATH_1}" =~ /bash$ ]] && readlink -f "${SCRIPT_PATH_1}" || exit 1)"
+SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd -P || exit 1)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd -P || exit 1)"
+SCRIPT_FILENAME="$(basename "${SCRIPT_PATH}")"
+# shellcheck source=lib/ssm_env.bash
+source "${SCRIPT_DIR}/lib/ssm_env.bash"
+
+die() { echo "${SCRIPT_FILENAME}: $*" >&2; exit 1; }
+
+# Finds and prints the path to the module config in the given directory.
+# Accepted filenames: module.yaml, module.yml, module.yaml.tmpl, module.yml.tmpl,
+# wenv.yaml, wenv.yml.
+# Dies if none or more than one exists.
+# Args: <dir>
+_find_module_config() {
+  local dir="$1"
+  local found=() f
+  for f in module.yaml module.yml module.yaml.tmpl module.yml.tmpl wenv.yaml wenv.yml; do
+    [[ -f "${dir}/${f}" ]] && found+=("${dir}/${f}")
+  done
+  if [[ "${#found[@]}" -gt 1 ]]; then
+    die "ambiguous module config: multiple files exist in ${dir}: ${found[*]}"
+  elif [[ "${#found[@]}" -eq 0 ]]; then
+    die "no module config found in ${dir} (expected one of: module.yaml," \
+        "module.yml, module.yaml.tmpl, module.yml.tmpl, wenv.yaml, wenv.yml)"
+  fi
+  echo "${found[0]}"
+}
+
+# Prints "true"/exits 0 if the config at <path> must be processed through
+# envsubst before parsing: either it is a .tmpl file, or it is a wenv.* config
+# (which is always templated, regardless of extension).
+# Args: <config-path>
+_config_is_template() {
+  local path="$1"
+  local name="${path##*/}"
+  [[ "${path}" == *.tmpl || "${name}" == "wenv.yaml" || "${name}" == "wenv.yml" ]]
+}
+
+# Checks that all ${VAR} references in a templated config file are set and non-empty.
+# Only applies to configs processed through envsubst (see _config_is_template).
+# Must be called directly (not inside $()) so that die exits the main process.
+# Args: <config-path>
+_check_module_config_template_vars() {
+  local path="$1"
+  _config_is_template "${path}" || return 0
+  local missing=() var
+  while IFS= read -r var; do
+    [[ -z "${!var:-}" ]] && missing+=("${var}")
+  done < <(grep -oP '(?<=\$\{)[A-Za-z_][A-Za-z0-9_]*(?=\})' "${path}" | sort -u)
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    die "template ${path##*/} references env vars with no value: ${missing[*]}"
+  fi
+}
+
+# Reads the module config and prints the selected profile's subtree to stdout.
+# If the path ends in .tmpl, the file is processed through envsubst first.
+# The config is a map of profile-name -> config; the profile named by
+ # ENV_PROFILE (default "default") is selected, so downstream readers see a flat
+# config. Dies if the requested profile is absent.
+# Must be called via a plain assignment (config_content="$(...)"), not `local
+# x="$(...)"`, so that die's non-zero status propagates and exits the process.
+# Args: <config-path>
+_load_module_config() {
+  local path="$1"
+  local profile="${ENV_PROFILE:-"default"}"
+  local content
+  if _config_is_template "${path}"; then
+    content="$(envsubst <"${path}")"
+  else
+    content="$(cat "${path}")"
+  fi
+  if [[ "$(yq "has(\"${profile}\")" <<<"${content}")" != "true" ]]; then
+    die "module config ${path##*/} has no profile '${profile}'"
+  fi
+  yq ".\"${profile}\"" <<<"${content}"
+}
+
+# Reads iam_role from the module config. Prints the ARN, or empty string if
+# iam_role is not set (caller should then use current AWS credentials).
+# Env: MODULE_PATH_FULL
+_resolve_module_role_arn() {
+  local config config_content iam_role
+  config="$(_find_module_config "${MODULE_PATH_FULL}")"
+  _check_module_config_template_vars "${config}"
+  config_content="$(_load_module_config "${config}")"
+  iam_role="$(yq '.iam_role // ""' <<<"${config_content}")"
+  [[ -z "${iam_role}" ]] && return 0
+  [[ "${iam_role}" =~ ^arn:aws:iam::[0-9]{12}:role/ ]] \
+    || die "iam_role in ${config#"$(pwd)/"} must be a full ARN of the form arn:aws:iam::<12-digit-account>:role/... (got: ${iam_role})"
+  echo "${SCRIPT_FILENAME}: iam_role found in ${config#"$(pwd)/"}" >&2
+  echo "${iam_role}"
+}
+
+load_module_paths() {
+  export MODULE_PATH="${MODULE_PATH:-"."}"
+  export MODULE_PATH_FULL="$(cd "${MODULE_PATH}" && pwd -P || exit 1)"
+}
+
+with_module_paths() {
+  load_module_paths
+  exec "$@"
+}
+
+load_module_aws_iam_role_env() {
+  load_module_paths # provides MODULE_PATH_FULL needed for _resolve_module_role_arn
+
+  ROLE_ARN="$(_resolve_module_role_arn)"
+  if [[ -z "${ROLE_ARN}" ]]; then
+    echo "${SCRIPT_FILENAME}: no iam_role in module config, using current AWS credentials" >&2
+    return 0
+  fi
+
+  # --- Assume role ---
+  STS_SESSION_NAME="$(whoami)-$(hostname -s 2>/dev/null || hostname)"
+  STS_SESSION_NAME="${STS_SESSION_NAME//[^a-zA-Z0-9+=,.@_-]/_}"
+  STS_DURATION="${STS_DURATION:-1200}" # 20 minutes
+  ASSUME_ARGS=(sts assume-role
+    --role-arn "${ROLE_ARN}"
+    --role-session-name "${STS_SESSION_NAME}"
+    --duration-seconds "${STS_DURATION}"
+  )
+
+  JSON="$(aws "${ASSUME_ARGS[@]}" 2>&2)" || die "AssumeRole failed for ${ROLE_ARN}"
+
+  # Helpful debug info (comment out if you prefer silence)
+  echo "${SCRIPT_FILENAME}: role assumed: role_arn=${ROLE_ARN}" >&2
+
+  AWS_ACCESS_KEY_ID="$(jq -r '.Credentials.AccessKeyId' <<<"${JSON}")"
+  AWS_SECRET_ACCESS_KEY="$(jq -r '.Credentials.SecretAccessKey' <<<"${JSON}")"
+  AWS_SESSION_TOKEN="$(jq -r '.Credentials.SessionToken' <<<"${JSON}")"
+  export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+}
+
+with_module_aws_iam_role_env() {
+  load_module_aws_iam_role_env
+  exec "$@"
+}
+
+# Reads env_vars_from_ssm_* from the module config and exports each resolved param as an env var.
+# Prereq: load_module_paths must have been called (MODULE_PATH_FULL must be set).
+load_module_ssm_env() {
+  local config config_content
+  config="$(_find_module_config "${MODULE_PATH_FULL}")"
+  _check_module_config_template_vars "${config}"
+  local config_rel="${config#"$(pwd)/"}"
+  config_content="$(_load_module_config "${config}")"
+
+  # Load params by explicit paths (env_vars_from_ssm_paths_list)
+  local ssm_paths=()
+  while IFS= read -r path; do
+    ssm_paths+=("${path}")
+  done < <(yq '.env_vars_from_ssm_paths_list // [] | .[]' <<<"${config_content}")
+  if [[ "${#ssm_paths[@]}" -gt 0 ]]; then
+    local map_for_ssm_paths
+    map_for_ssm_paths="$(get_ssm_params_by_names "${ssm_paths[@]}")"
+    export_envs_from_ssm_params "${map_for_ssm_paths}" "${config_rel}"
+  fi
+
+  # Load params by explicit name mapping (env_vars_from_ssm)
+  local named_map
+  named_map="$(yq -o=json '.env_vars_from_ssm_paths_map // {}' <<<"${config_content}")"
+  if [[ "$(jq 'length' <<<"${named_map}")" -gt 0 ]]; then
+    local ssm_paths_for_map=()
+    while IFS= read -r path; do
+      ssm_paths_for_map+=("${path}")
+    done < <(jq -r 'values[]' <<<"${named_map}")
+    local fetched_for_map
+    fetched_for_map="$(get_ssm_params_by_names "${ssm_paths_for_map[@]}")"
+    export_envs_from_ssm_named_map "${named_map}" "${fetched_for_map}" "${config_rel}"
+  fi
+
+  # Load params by path prefix (env_vars_from_ssm_path_prefix_list)
+  local ssm_prefixes=()
+  while IFS= read -r prefix; do
+    ssm_prefixes+=("${prefix}")
+  done < <(yq '.env_vars_from_ssm_path_prefix_list // [] | .[]' <<<"${config_content}")
+  local p
+  for p in "${ssm_prefixes[@]+"${ssm_prefixes[@]}"}"; do
+    local map_for_ssm_prefixes
+    map_for_ssm_prefixes="$(get_ssm_params_by_prefix "${p}")"
+    export_envs_from_ssm_params "${map_for_ssm_prefixes}" "${config_rel}"
+  done
+}
+
+with_module_ssm_env() {
+  load_module_ssm_env
+  exec "$@"
+}
+
+# Reads env_vars_map from the module config and applies each entry: a non-null
+# value is exported as ENV_VAR_NAME=value; a null value unsets ENV_VAR_NAME.
+# Meant to run after role assumption and SSM loading, so it can deliberately
+# override or remove those values (e.g. unset a stale AWS_SESSION_TOKEN that was
+# inherited from the parent environment and would otherwise be passed on).
+# Prereq: load_module_paths must have been called (MODULE_PATH_FULL must be set).
+load_module_env_vars() {
+  local config config_content
+  config="$(_find_module_config "${MODULE_PATH_FULL}")"
+  _check_module_config_template_vars "${config}"
+  local config_rel="${config#"$(pwd)/"}"
+  config_content="$(_load_module_config "${config}")"
+
+  local env_map
+  env_map="$(yq -o=json '.env_vars_map // {}' <<<"${config_content}")"
+  [[ "$(jq 'length' <<<"${env_map}")" -eq 0 ]] && return 0
+
+  # Unset entries whose value is null.
+  local name
+  while IFS= read -r name; do
+    unset "${name}"
+  done < <(jq -r 'to_entries[] | select(.value == null) | .key' <<<"${env_map}")
+
+  # Export entries whose value is non-null (coerced to string).
+  local set_lines
+  set_lines="$(jq -r 'to_entries[] | select(.value != null)
+    | "export " + (.key | @sh) + "=" + (.value | tostring | @sh)' <<<"${env_map}")"
+  [[ -n "${set_lines}" ]] && eval "${set_lines}"
+
+  # Log what was applied.
+  echo "Environment variables applied from ${config_rel} (env_vars_map):" >&2
+  jq -r 'to_entries[] | if .value == null then "- \(.key) (unset)" else "- \(.key)" end' <<<"${env_map}" >&2
+  echo >&2
+}
+
+with_module_env_vars() {
+  load_module_env_vars
+  exec "$@"
+}
+
+# Prints the profile names from the module config in MODULE_PATH, one per line.
+# This only feeds completion, so everything that can be missing (the config, yq,
+# a readable YAML) means "no candidates" rather than an error.
+_completion_profiles() {
+  command -v yq >/dev/null 2>&1 || return 0
+  local config
+  config="$(_find_module_config "${MODULE_PATH:-"."}" 2>/dev/null)" || return 0
+  # The profile names are the top-level keys. They are plain names even in a
+  # templated config, so the file parses as YAML without envsubst first.
+  yq 'keys | .[]' "${config}" 2>/dev/null || return 0
+}
+
+# Prints the completion candidates for wenv's own arguments, one per line.
+# Args: the words typed after `wenv`, up to and including the one being
+# completed, which may be empty.
+# Everything from the command word on is completed by the shell side, which
+# never asks about it here.
+_completion_candidates() {
+  local prev=""
+  [[ "$#" -ge 2 ]] && prev="${*: -2:1}"
+  case "${prev}" in
+    -p | --profile) _completion_profiles ;;
+    *) printf '%s\n' "-p" "--profile" "--" ;;
+  esac
+}
+
+main() {
+  # Completion runs on every TAB, so it answers before the dependency checks and
+  # without ever reaching AWS.
+  if [[ "${1:-""}" == "--completion-bash" ]]; then
+    shift
+    _completion_candidates "$@"
+    return 0
+  fi
+
+  command -v aws       >/dev/null || die "aws CLI not found"
+  command -v jq        >/dev/null || die "jq not found"
+  command -v yq        >/dev/null || die "yq not found"
+  command -v envsubst  >/dev/null || die "envsubst not found"
+
+  local profile="default"
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      -p|--profile) [[ -n "${2:-}" ]] || die "$1 requires an argument"; profile="$2"; shift 2 ;;
+      --) shift; break ;;
+      -*) die "unknown option: $1" ;;
+      *) break ;;
+    esac
+  done
+  ENV_PROFILE="${profile}" load_module_aws_iam_role_env
+  ENV_PROFILE="${profile}" load_module_ssm_env
+  ENV_PROFILE="${profile}" load_module_env_vars
+  exec "$@"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi
