@@ -81,4 +81,5 @@ mise install
 | `src/lib/ssm_env.bash` | SSM helpers sourced by `wenv`.                           |
 | `gen/wenv`             | `wenv` packed with its helpers into one file, committed. |
 | `Makefile`             | `make gen` regenerates `gen/wenv` with sosh.             |
+| `CHANGELOG.md`         | Changes per version.                                     |
 | `mise.toml`            | Tools the repo needs, pinned with `mise.lock`.           |
