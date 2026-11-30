@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.0 (2026-12-01)
+
 - Move wenv to a dedicated repository.
 
 ## 0.6.0 (2026-09-03)

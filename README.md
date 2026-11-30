@@ -45,7 +45,7 @@ jq = "1.8.2"
 
 # releases: https://github.com/rynkowsg/wenv/tags
 wenv = {
-    version = "0.6.0",
+    version = "0.7.0",
     url = "https://raw.githubusercontent.com/rynkowsg/wenv/v{{version}}/gen/wenv",
     bin = "wenv",
     depends = ["awscli", "jq", "yq"],
